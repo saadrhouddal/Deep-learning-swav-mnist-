@@ -1,0 +1,174 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage{newtxtext,newtxmath}
+\usepackage[a4paper,top=1.4cm,bottom=1.6cm,hmargin=1.6cm,columnsep=0.6cm,footskip=0.7cm]{geometry}
+\usepackage{amsmath,booktabs,graphicx,microtype,titlesec,enumitem}
+\usepackage[font=small,labelfont=bf,skip=4pt]{caption}
+\usepackage[hidelinks]{hyperref}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{0.5em}{}
+\titlespacing*{\section}{0pt}{1.1ex plus .3ex}{0.5ex}
+\setlist{nosep,leftmargin=1.2em}
+\setlength{\textfloatsep}{8pt plus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt}
+\setlength{\abovedisplayskip}{4pt}
+\setlength{\belowdisplayskip}{4pt}
+\raggedbottom
+\newcommand{\pp}[1]{\textbf{#1}\enspace}
+\newcommand{\sd}[1]{{\scriptsize$\,\pm\,$#1}}
+
+\title{\vspace{-1.3cm}\Large\textbf{SwAV on MNIST with Only 100 Labels: Method, Results and Comparison}}
+\author{Saad Rhouddal\\[1pt]{\small Deep Learning class project, December 2026}}
+\date{\vspace{-0.9cm}}
+
+\begin{document}
+\maketitle
+
+\section{Goal}
+We want to classify handwritten digits using only \textbf{100 labeled images} (10 per digit). We also have 60,000 training images \emph{without} their labels. We first train a network on the unlabeled images with SwAV~\cite{swav}, a self-supervised method, and then use the 100 labels to turn it into a classifier. We compare this with methods that never use SwAV, and with the notebooks of two teammates, Rim and Solenn.
+
+\pp{Protocol.} Settings are fixed in advance or chosen by 5-fold cross-validation (CV) on the 100 labeled images. The test images are used only to report scores.
+
+\section{Shared preprocessing}
+The same file, \texttt{preprocessing.py}, is imported by all three notebooks, so their scores can be compared. It does four things:
+\begin{itemize}
+\item \textbf{Loading:} the standard MNIST split~\cite{mnist}, with 60,000 training and 10,000 test images ($28\times28$, grayscale).
+\item \textbf{Normalization:} pixels are scaled to $[0,1]$, then standardized with the MNIST mean and standard deviation: \mbox{$x'=(x-0.1307)/0.3081$}.
+\item \textbf{The 100 labels:} 10 images per digit are drawn at random with a fixed seed (42). The code checks that the split is balanced and has no duplicates. A checksum (\texttt{3521659ad9}) lets everyone verify that they have the same images.
+\item \textbf{Unlabeled images:} all 60,000 training images, without their labels. They include the 100 labeled ones, as is usual in semi-supervised learning. A raw copy is kept, so that the SwAV views are cropped first and normalized last.
+\end{itemize}
+
+\section{Method}
+\pp{Idea of SwAV.} Two views of the same image should belong to the same group. SwAV learns the groups and the network together, without labels, in four steps.
+
+\pp{1. Multi-crop.} Each image gives $V=6$ random views: 2 large ($28\times28$, 50--100\% of the image) and 4 small ($16\times16$, 20--50\%). Views are slightly rotated ($\pm15^\circ$), with random contrast and noise. There are no flips and no large rotations, since they can change the digit.
+
+\pp{2. Prototypes.} An encoder and a small projector turn view $v$ into a unit vector $z_v$. It is compared with $K=100$ learned unit vectors $c_k$, the \emph{prototypes}, which act as group centers:
+\begin{equation}
+p_v^{(k)}=\frac{\exp(z_v^\top c_k/\tau)}{\sum_{j}\exp(z_v^\top c_j/\tau)},\qquad \tau=0.1 .
+\end{equation}
+
+\pp{3. Balanced codes.} Each large view gets a target assignment $q$, its \emph{code}. If the network chose codes freely, it could put every image in one group (\emph{collapse}). The Sinkhorn-Knopp algorithm~\cite{cuturi} (3 iterations, $\varepsilon=0.05$) prevents this by sharing each batch equally between the prototypes:
+\begin{equation}
+Q=\mathrm{Diag}(u)\,\exp\!\left(C^\top Z/\varepsilon\right)\mathrm{Diag}(w).
+\end{equation}
+
+\pp{4. Swapped prediction.} The code of one view must be predicted from the \emph{other} views:
+\begin{equation}
+\mathcal{L}=-\frac{1}{2(V-1)}\sum_{s=1}^{2}\sum_{v\neq s}\sum_{k=1}^{K} q_s^{(k)}\log p_v^{(k)} .
+\end{equation}
+
+\pp{Network and training.} The encoder has 5 convolution layers ($32,32,64,64,128$ filters) and global average pooling. It outputs 128 features and has only 139,168 parameters. We train for 30 epochs (7,020 updates) with AdamW, batch size 256 and learning rate $10^{-3}$ (warm-up, then cosine decay). The loss falls from 4.03 to 1.29, far below the collapse value $\ln K=4.61$, and all 100 prototypes stay in use.
+
+\pp{Using the 100 labels.} We test four classifiers:
+\begin{itemize}
+\item \textbf{kNN:} copies the digit of the closest labeled images in feature space.
+\item \textbf{Linear probe:} logistic regression on the frozen features.
+\item \textbf{Prototypes:} each prototype takes the digit of its closest labeled image (letting more images vote did no better in CV), and a test image takes the digit of its closest prototype. No classifier is trained.
+\item \textbf{Fine-tuning:} the whole network is trained further on the 100 labels. The learning rates and number of epochs are chosen among 18 combinations.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/overview.pdf}
+\caption{What SwAV learns without labels. (a)~Six prototypes for different digits, with the unlabeled images closest to each: every row shows one digit in one writing style. (b,\,c)~Maps of the same 2,000 training images. With raw pixels, several digits overlap (4 and 9 for example). With SwAV features, they form much clearer groups. The labels are only used to color the points.}
+\label{fig:overview}
+\end{figure*}
+
+\section{Results}
+\begin{table}[b]
+\centering\small
+\setlength{\tabcolsep}{4.5pt}
+\caption{Accuracy (\%) with 100 labels. ``Mac'' is the main run and ``Colab'' an earlier run of the same model. $\pm$ is the standard deviation over 5 seeds (3 for the last row), and it does not include SwAV, which is trained once per run.}
+\label{tab:main}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & CV & \multicolumn{2}{c}{Test} \\
+\cmidrule(l){3-4}
+Method & Mac & Mac & Colab \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Without SwAV}}\\
+CNN, 3 layers & -- & 71.70\sd{2.38} & -- \\
+kNN on pixels & 64 & 72.07 & 72.08 \\
+PCA + logistic regression & 73 & 75.26 & 75.26 \\
+MLP & -- & 77.26\sd{0.95} & -- \\
+CNN, 5 layers (our encoder) & -- & 81.50\sd{1.03} & 81.28\sd{0.78} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{With SwAV}}\\
+kNN & 95 & 92.53 & 91.77 \\
+Fine-tuning & 93 & 93.83\sd{0.21} & 92.27\sd{0.32} \\
+Linear probe & 96 & 95.01 & 94.35 \\
+\textbf{Prototypes} & \textbf{100} & \textbf{96.03} & -- \\
+\midrule
+CNN, 60,000 labels & -- & 99.37\sd{0.05} & 99.40\sd{0.02} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\pp{SwAV brings a large gain.} With the same network and the same labels, accuracy goes from 81.5\% to 96.0\% (Table~\ref{tab:main}, Figure~\ref{fig:acc}): 397 mistakes on 10,000 images instead of 1,850. Even the weakest SwAV method beats every method without it. Figure~\ref{fig:overview} shows why: the digits are already separated before any label is used.
+
+\pp{The simplest classifier wins.} The prototype classifier has the best score in CV and on the test set. Fine-tuning does not help here, possibly because 100 images are too few to improve a network that is already good.
+
+\pp{Remaining errors.} The same network with all 60,000 labels reaches 99.4\%, so 3.3 points are missing. The most common mistakes are 8 read as 9 (79 times), 7 read as 2 (62) and 4 read as 7 (42).
+
+\section{Comparison with the team}
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\caption{The three notebooks, on the same 100 labels. Rim's and Solenn's scores come from one run each.}
+\label{tab:team}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+ & Ours & Rim & Solenn \\
+\midrule
+Encoder & 5 conv & 3 conv & ResNet-18 \\
+Parameters & 139k & 93k & 11.2M \\
+Views (large + small) & 2 + 4 & 2 + 2 & 2 + 2 \\
+Prototypes & 100 & 50 & 300 \\
+Epochs / updates & 30 / 7,020 & 50 / 11,700 & 20 / 2,340 \\
+SwAV time & 6.5 min & 8.7 min & 20 min \\
+Machine & Mac & Mac & Colab GPU \\
+\midrule
+CNN without SwAV (\%) & \textbf{81.50} & 69.64 & 70.73 \\
+SwAV + kNN (\%) & \textbf{92.53} & -- & 72.79 \\
+SwAV + linear probe (\%) & \textbf{95.01} & 91.21 & 77.37 \\
+SwAV + fine-tuning (\%) & \textbf{93.83} & 88.47 & 92.62 \\
+SwAV + prototypes (\%) & \textbf{96.03} & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:team} compares the three notebooks. To understand the gaps, we also ran our teammates' evaluation code on \emph{our} encoder.
+
+\pp{Rim.} We found two causes. First, the encoder: with Rim's training settings and no SwAV, 5 layers give about 80\% and 3 layers about 71\%. Second, the evaluation settings are fixed instead of chosen by CV: Rim's linear probe gives 92.7\% on our encoder, against 95.0\% with ours. The rest comes from the encoder and its pretraining, which we did not separate.
+
+\pp{Solenn.} Solenn's linear probe gives 92.5\% on our encoder, against 77.4\% on Solenn's, so the difference comes mostly from the features. The likely reason is training length: the encoder is 80 times larger but gets 3 times fewer updates. Fine-tuning retrains the whole network and recovers 92.6\%. The kNN also uses $k=20$ neighbors with only 10 images per digit, so at least half of the neighbors show another digit. On our encoder, going from $k=1$ to $k=20$ lowers the test accuracy from 92.6\% to 83.9\%.
+
+\pp{Run time.} Our model is small and creates its views on the GPU, a whole batch at a time. Solenn's run is longer mainly because ResNet-18 needs about 16 times more computation per image. Rim's notebook took 73 min on Kaggle but 8.7 min on a Mac with the same settings and similar scores (89.7\% and 91.2\% for the linear probe). It creates its views one image at a time on the CPU, so the likely cause is a slower CPU on Kaggle.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/accuracy.pdf}
+\caption{Test accuracy of every method (main run, on a Mac). The axis starts at 65\%.}
+\label{fig:acc}
+\end{figure}
+
+\section{Limits}
+\begin{itemize}
+\item SwAV was trained with one seed per run. Scores differ by 0.7 to 1.6 points between Mac and Colab, so the order of the four SwAV classifiers could change. The gain over the methods without SwAV is much larger.
+\item CV on 100 images is approximate: the prototypes reach 100\% in CV but 96.0\% on the test set.
+\item The notebooks differ in several ways at once, so Table~\ref{tab:team} alone does not show which choice causes each gap.
+\end{itemize}
+
+\section{Conclusion}
+With 100 labels, SwAV raises the accuracy of a small network from 81.5\% to 96.0\%, after less than 10 minutes of training without labels. The best classifier simply gives a digit name to each group that SwAV found. The next step is to train with several seeds, to confirm this order.
+
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}\setlength{\parsep}{0pt}
+\bibitem{swav} M.~Caron, I.~Misra, J.~Mairal, P.~Goyal, P.~Bojanowski, A.~Joulin. Unsupervised Learning of Visual Features by Contrasting Cluster Assignments. \emph{NeurIPS}, 2020.
+\bibitem{mnist} Y.~LeCun, L.~Bottou, Y.~Bengio, P.~Haffner. Gradient-Based Learning Applied to Document Recognition. \emph{Proc.\ IEEE}, 86(11), 1998.
+\bibitem{cuturi} M.~Cuturi. Sinkhorn Distances: Lightspeed Computation of Optimal Transport. \emph{NeurIPS}, 2013.
+\end{thebibliography}
+\end{document}
